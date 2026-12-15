@@ -13,13 +13,13 @@ it: `@appsolodev/react-native-sdk` on npm carries the same sources.
 
 In Xcode: File > Add Package Dependencies, enter
 `https://github.com/appsolo-dev/appsolo-ios` and choose "Up to Next Major Version" from
-`1.0.0`. Add the `Appsolo` library to your app target.
+`1.1.0`. Add the `Appsolo` library to your app target.
 
 In a `Package.swift`:
 
 ```swift
 dependencies: [
-  .package(url: "https://github.com/appsolo-dev/appsolo-ios", from: "1.0.0"),
+  .package(url: "https://github.com/appsolo-dev/appsolo-ios", from: "1.1.0"),
 ],
 targets: [
   .target(
@@ -30,7 +30,7 @@ targets: [
 ```
 
 Requires iOS 15 or newer and Swift 5.9 (Xcode 15) or newer. Releases are tagged
-with their version (`1.0.0`, no "v").
+with their version (`1.1.0`, no "v").
 
 ## Install with CocoaPods
 
@@ -41,12 +41,12 @@ platform :ios, "15.0"
 use_frameworks!
 
 target "YourApp" do
-  pod "Appsolo", :git => "https://github.com/appsolo-dev/appsolo-ios.git", :tag => "1.0.0"
+  pod "Appsolo", :git => "https://github.com/appsolo-dev/appsolo-ios.git", :tag => "1.1.0"
 end
 
 # Only for a Notification Service Extension (see Rich push notifications):
 target "YourNotificationService" do
-  pod "AppsoloNotificationService", :git => "https://github.com/appsolo-dev/appsolo-ios.git", :tag => "1.0.0"
+  pod "AppsoloNotificationService", :git => "https://github.com/appsolo-dev/appsolo-ios.git", :tag => "1.1.0"
 end
 ```
 

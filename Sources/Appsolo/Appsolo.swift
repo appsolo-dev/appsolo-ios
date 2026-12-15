@@ -346,15 +346,30 @@ public final class Appsolo: NSObject {
         return true
     }
 
-    /// Resolve `(appUserID, isAnonymous)` the way both configure entry points
-    /// need it. Anonymous flow uses the keychain-backed device id, prefixed to
-    /// match the convention upstream consumers grep for (similar to RC's
-    /// `$RCAnonymousID:` prefix but our own).
+    /// Resolve `(appUserID, isAnonymous)` the way every configure entry point
+    /// needs it, before anything is sent and before the purchase engine's
+    /// `Transaction.updates` observer starts:
+    ///
+    ///   1. A non-empty `appUserID` wins and is persisted as the logged-in
+    ///      user (replacing a different one), as RevenueCat does.
+    ///   2. Without one, the user the last `logIn` / `configure(appUserID:)`
+    ///      persisted is resumed, until `logOut` / `reset` / `wipe` / an
+    ///      account deletion clears it (RevenueCat parity: an app that
+    ///      configures without an id and logs in once its auth loads stays
+    ///      that user meanwhile, instead of posting renewals and reading
+    ///      entitlements as the anonymous subject). See `PersistedAppUserID`.
+    ///   3. Else the anonymous id: the keychain-backed device id, prefixed to
+    ///      match the convention upstream consumers grep for (similar to RC's
+    ///      `$RCAnonymousID:` prefix but our own).
     private static func resolveConfiguredIdentity(
         _ appUserID: String?
     ) -> (resolved: String, isAnonymous: Bool) {
         if let provided = appUserID, !provided.isEmpty {
+            PersistedAppUserID.save(provided)
             return (provided, false)
+        }
+        if let persisted = PersistedAppUserID.load() {
+            return (persisted, false)
         }
         return ("$SKAnonymousID:" + DeviceID.get(), true)
     }
@@ -423,10 +438,14 @@ public final class Appsolo: NSObject {
             return trimmed.isEmpty ? nil : trimmed
         }()
 
-        // Computed outside the lock — DeviceID.get() hits the Keychain.
-        let anonymousFallbackId = "$SKAnonymousID:" + DeviceID.get()
+        // Computed outside the lock — DeviceID.get() hits the Keychain. A
+        // logged-in user persisted by an earlier launch is resumed here too
+        // (see `resolveConfiguredIdentity`), so an analytics-only app keeps
+        // its user across launches like a `configure`d one.
+        let (fallbackId, fallbackIsAnonymous) = resolveConfiguredIdentity(nil)
 
         var seededCore = false
+        var seededIdentity = false
         let shouldWire: Bool = shared.stateQueue.sync {
             if shared.observabilityWired { return false }
             shared.observabilityWired = true
@@ -440,8 +459,9 @@ public final class Appsolo: NSObject {
                 shared.configuredApiKey = apiKey
                 shared.configuredServerURL = normalizedServerURL
                 if shared.currentAppUserID == nil {
-                    shared.currentAppUserID = anonymousFallbackId
-                    shared.currentIsAnonymous = true
+                    shared.currentAppUserID = fallbackId
+                    shared.currentIsAnonymous = fallbackIsAnonymous
+                    seededIdentity = true
                 }
                 seededCore = true
             }
@@ -450,6 +470,9 @@ public final class Appsolo: NSObject {
         guard shouldWire else { return }
 
         if seededCore {
+            if seededIdentity, !fallbackIsAnonymous {
+                Appsolo.Identity._seedConfiguredUser(fallbackId)
+            }
             // Give Identity/attributes the same backend coordinates the ingest
             // path just got, so `Identity.logIn(...)` and `setEmail(...)` work
             // in an app that only ever called `Analytics.init`.
@@ -457,7 +480,7 @@ public final class Appsolo: NSObject {
             EntitlementsService.shared.configure(
                 serverURL: normalizedServerURL,
                 apiKey: apiKey,
-                userId: anonymousFallbackId
+                userId: shared.stateQueue.sync { shared.currentAppUserID } ?? fallbackId
             )
             AccountDeletion.shared.resumeAfterConfigure()
         }
@@ -738,9 +761,16 @@ public final class Appsolo: NSObject {
     @available(*, deprecated, message: "Use Appsolo.Identity.logOut() instead")
     @discardableResult
     public static func logOut() async throws -> CustomerInfo {
-        try await Identity.logOut()
-        // Mirror the historical contract — return the (now empty/refreshed)
-        // CustomerInfo so callers that branch on entitlements keep working.
+        try Identity._startLogOut()
+        return await _finishLegacyLogOut()
+    }
+
+    /// The asynchronous rest of the `logOut()` facade, after
+    /// `Identity._startLogOut()`: the entitlements refresh, then the
+    /// historical return value — the (now empty/refreshed) CustomerInfo, so
+    /// callers that branch on entitlements keep working.
+    @_spi(ReactNative) public static func _finishLegacyLogOut() async -> CustomerInfo {
+        await Identity._finishLogOut()
         if let cached = EntitlementsService.shared.current() {
             return cached
         }
@@ -799,6 +829,9 @@ public final class Appsolo: NSObject {
             // exactly as it did before that guard existed.
             shared.observabilityWired = false
         }
+        // A test's logged-in user must not be resumed by the next test's
+        // `configure` without an id.
+        PersistedAppUserID.clear()
     }
 
     /// Reset legacy state to a fresh anonymous identity. Used by

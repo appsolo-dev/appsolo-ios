@@ -864,7 +864,12 @@ internal final class AccountDeletion: @unchecked Sendable {
     /// files), push events, pending attribute posts; and the crash reporter's
     /// state of the old identity (breadcrumbs, tags, extras, explicit user),
     /// so nothing of it is written back to disk or sent with a later report.
+    ///
+    /// Also forgets the persisted logged-in user id: every reset reaches
+    /// here in its phase 1, so a process killed before phase 3 never resumes
+    /// the reset user at the next launch (phase 3 clears it again).
     private func dropNativeQueues() {
+        PersistedAppUserID.clear()
         Appsolo.discardQueuedTelemetry()
         SKCrashReporting.shared.dropStateForDeletion()
         PushEventQueue.shared.dropAll()

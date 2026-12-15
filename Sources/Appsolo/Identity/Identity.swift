@@ -166,7 +166,12 @@ public extension Appsolo {
         /// is genuine and the loser must still be invalidated.
         ///
         /// Guarded by `queue`, like every other piece of state on this type.
-        private static var inFlightLogIns: [String: Task<LogInResult, Error>] = [:]
+        ///
+        /// Only a login no newer change has overtaken is joined (its
+        /// generation is still the current one): `logIn(A)`, `logOut()`,
+        /// `logIn(A)` must end signed in as A, not join the first login, which
+        /// the logout superseded.
+        private static var inFlightLogIns: [String: (task: Task<LogInResult, Error>, generation: Int)] = [:]
 
         /// Identify this device as a known user. POSTs the
         /// `(anonymous_id, user_id)` pair to `/api/sdk/users/identify` so
@@ -183,6 +188,17 @@ public extension Appsolo {
         /// request — see `inFlightLogIns`.
         @discardableResult
         public static func logIn(_ userId: String) async throws -> LogInResult {
+            try await _startLogIn(userId).value
+        }
+
+        /// The synchronous start of `logIn`: the guards, then, under the
+        /// queue, either the login already in flight for `userId` or a new
+        /// one whose generation is taken HERE, before this returns. So a call
+        /// that starts after this one returned (a `logOut`, `reset`, `wipe`,
+        /// another `logIn`) supersedes it, whatever the threads do next. The
+        /// React Native bridge starts identity calls in JavaScript's order
+        /// through this (`IdentityCallOrder`).
+        @_spi(ReactNative) public static func _startLogIn(_ userId: String) throws -> Task<LogInResult, Error> {
             // Gates on CORE, not on the purchase engine. Identity is a core
             // capability: an app that keeps its own IAP library (or ships
             // analytics only) calls `Appsolo.configureCore(...)` — or just
@@ -197,31 +213,38 @@ public extension Appsolo {
             // Join an identical login already in flight rather than starting a
             // second one that would only race the first. Both callers await the
             // same task, so both observe the same outcome — success or failure.
-            let work: Task<LogInResult, Error> = queue.sync {
-                if let existing = inFlightLogIns[userId] { return existing }
-                let started = Task { try await performLogIn(userId) }
-                inFlightLogIns[userId] = started
+            return queue.sync {
+                if let existing = inFlightLogIns[userId], existing.generation == identityGeneration {
+                    return existing.task
+                }
+                // Bumped and captured with the slot: any newer mutation
+                // (`logOut`/`reset`/`wipe`/a `logIn` for another id) bumps
+                // again, and the completion detects "raced past" by
+                // comparing.
+                identityGeneration += 1
+                let myGeneration = identityGeneration
+                let started = Task { try await performLogIn(userId, myGeneration: myGeneration) }
+                inFlightLogIns[userId] = (started, myGeneration)
                 return started
             }
-            return try await work.value
         }
 
         /// The actual login. Only ever entered once per (user id, in-flight
         /// window) — see `inFlightLogIns`.
-        private static func performLogIn(_ userId: String) async throws -> LogInResult {
+        private static func performLogIn(_ userId: String, myGeneration: Int) async throws -> LogInResult {
             // Clear the slot on EVERY exit, including the throwing ones: a
             // failed login must not pin its own failure onto later attempts.
-            defer { queue.sync { inFlightLogIns.removeValue(forKey: userId) } }
+            // Only its own slot: a newer login for the same id may hold it.
+            defer {
+                queue.sync {
+                    if inFlightLogIns[userId]?.generation == myGeneration {
+                        inFlightLogIns.removeValue(forKey: userId)
+                    }
+                }
+            }
 
             let previous = current
             let (apiKey, baseURL) = Appsolo.identityConfigSnapshot()
-            // Bump and capture under the queue — any newer mutation
-            // (`logOut`/`reset`/`wipe`/concurrent `logIn`) will bump again
-            // and our completion below detects "raced past" by comparing.
-            let myGeneration: Int = queue.sync {
-                identityGeneration += 1
-                return identityGeneration
-            }
 
             let result: (created: Bool, body: Data)
             do {
@@ -260,6 +283,10 @@ public extension Appsolo {
             let applied: Bool = queue.sync {
                 if identityGeneration != myGeneration { return false }
                 _userId = userId
+                // Persisted under the same lock as the generation check, so
+                // a `logOut` / `reset` racing this commit is ordered with it:
+                // whichever runs last decides what the next launch resumes.
+                PersistedAppUserID.save(userId)
                 return true
             }
             guard applied else {
@@ -296,6 +323,14 @@ public extension Appsolo {
         /// keeps it stable across logout (analytics continuity for the
         /// same physical install). Use `wipe()` for a full identity reset.
         public static func logOut() async throws {
+            try _startLogOut()
+            await _finishLogOut()
+        }
+
+        /// The synchronous part of `logOut`: the guards and the local logout
+        /// (generation bumped, user id and its persisted copy dropped,
+        /// observers told). `_finishLogOut()` is the entitlements refresh.
+        @_spi(ReactNative) public static func _startLogOut() throws {
             // Core gate — see `logIn(_:)`.
             guard Appsolo.isCoreConfigured else { throw PurchasesError.notConfigured }
             if DeletionHold.isActive { throw DeletionError.pending() }
@@ -317,7 +352,10 @@ public extension Appsolo {
             // Android Identity.logOut Round E fix.
             queue.sync { identityGeneration += 1 }
             applyLocalLogOut(previous: previous, newSnapshot: newSnapshot, anonId: anonId)
+        }
 
+        /// The asynchronous rest of `logOut`.
+        @_spi(ReactNative) public static func _finishLogOut() async {
             // Best-effort entitlements refresh — logging out should not
             // throw just because the backend is unreachable.
             do {
@@ -341,6 +379,7 @@ public extension Appsolo {
             let previous = current
             queue.sync {
                 _userId = nil
+                PersistedAppUserID.clear()
                 identityGeneration += 1
             }
             // Re-keyed, not only invalidated: `invalidate()` keeps the stored
@@ -393,7 +432,9 @@ public extension Appsolo {
         // MARK: Internal — Appsolo facade entry points
 
         /// Used by `Appsolo.configure(...)` to seed the identified
-        /// userId when the host passes `appUserID:`. Bypasses the
+        /// userId when the host passes `appUserID:` (or when a logged-in user
+        /// persisted by an earlier launch is resumed; persisting is the
+        /// caller's, see `PersistedAppUserID`). Bypasses the
         /// backend identify call — at configure time we don't yet have
         /// a stable anonymous identity to merge.
         internal static func _seedConfiguredUser(_ userId: String?) {
@@ -416,6 +457,7 @@ public extension Appsolo {
         internal static func _applyReset() -> Snapshot {
             queue.sync {
                 _userId = nil
+                PersistedAppUserID.clear()
                 identityGeneration += 1
             }
             Appsolo.identityResetLocalState(notifyPush: false)
@@ -434,6 +476,7 @@ public extension Appsolo {
         internal static func _resetForTesting() {
             queue.sync {
                 _userId = nil
+                PersistedAppUserID.clear()
                 observers.removeAll()
                 network = BackendHttpClientIdentityNetwork()
                 identityGeneration = 0
@@ -456,7 +499,11 @@ public extension Appsolo {
             newSnapshot: Snapshot,
             anonId: String
         ) {
-            queue.sync { _userId = nil }
+            queue.sync {
+                _userId = nil
+                // The next launch's `configure` without an id is anonymous.
+                PersistedAppUserID.clear()
+            }
             Appsolo.identityDidChangeToAnonymousUser(anonId)
             EntitlementsService.shared.setCurrentUser(anonId)
             notifyChange(previous: previous, current: newSnapshot)

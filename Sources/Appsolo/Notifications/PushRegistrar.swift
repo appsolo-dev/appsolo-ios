@@ -39,8 +39,8 @@ internal struct PushDeviceUpsert: Codable, Equatable {
     var timezone: String?
     /// Set only for an EXPLICIT logout: the body then carries `user_id: null`
     /// (server unlinks). Otherwise a nil `userId` is omitted (server keeps the
-    /// link) — identity is in-memory only, so after a relaunch it is unknown,
-    /// not "logged out".
+    /// link) — a nil user id without an explicit logout (an install that never
+    /// signed in, or a reset) is unknown, not "logged out".
     var unlinkUser = false
 
     enum CodingKeys: String, CodingKey {
