@@ -611,20 +611,24 @@ public final class Appsolo: NSObject {
 
     public static func getCustomerInfo() async throws -> CustomerInfo {
         guard isConfigured else { throw PurchasesError.notConfigured }
-        // Fast path: cache hit (inside 24h grace).
+        // Fast path: a fresh cache (read within `EntitlementsService.cacheTTL`,
+        // no active entitlement past its expiration date).
         if let cached = EntitlementsService.shared.current() {
             return cached
         }
-        // Cache miss, expired, or marked stale by
-        // `invalidateCustomerInfoCache()` → refresh from backend, still
-        // answering the cache inside the grace window if that read fails.
-        return try await EntitlementsService.shared.refreshOrCachedWithinGrace()
+        // Cache miss, older than `cacheTTL`, an entitlement due to renew, or
+        // marked stale by `invalidateCustomerInfoCache()` → read the backend.
+        // When it cannot be read, the entitlements known on the device answer
+        // (`entitlements.verification == .verifiedOnDevice`): the cache cut at
+        // each entitlement's own expiration date, plus StoreKit's verified
+        // current entitlements. See `OfflineEntitlements`.
+        return try await EntitlementsService.shared.refreshOrOffline()
     }
 
-    /// Make the next `getCustomerInfo()` read the backend instead of the 24h
+    /// Make the next `getCustomerInfo()` read the backend instead of the
     /// cache, after something changed on the server that the device cannot
-    /// see (a promo code, a grant). The cached `CustomerInfo` stays the answer
-    /// if that read fails. The read reaches every `customerInfoStream`
+    /// see (a promo code, a grant). If that read fails, the offline answer
+    /// (built from the cached `CustomerInfo`) is returned. The read reaches every `customerInfoStream`
     /// subscriber. RevenueCat's `invalidateCustomerInfoCache()`.
     public static func invalidateCustomerInfoCache() {
         EntitlementsService.shared.markStale()

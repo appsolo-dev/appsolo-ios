@@ -41,6 +41,11 @@ public enum VerificationResult: String, Sendable, Codable {
     case failed
     /// Verification was not attempted (e.g. backend short-circuited the check).
     case notRequested = "not_requested"
+    /// The backend could not be reached and the entitlements were decided on
+    /// the device: the last cached answer with each entitlement cut at its
+    /// own expiration date, plus StoreKit 2's verified current entitlements.
+    /// RevenueCat's `verifiedOnDevice`.
+    case verifiedOnDevice = "verified_on_device"
 }
 
 // MARK: - Store / period type / ownership / package type
@@ -407,8 +412,8 @@ public struct EntitlementInfos: Sendable, Codable, Equatable {
     public let active: [String: EntitlementInfo]
     /// Verification status of the underlying source payload. For backend-
     /// driven entitlements this defaults to `.verified` (server validated the
-    /// receipt). For purely-local StoreKit 2 derived entitlements (offline
-    /// grace path) we record whatever StoreKit reported.
+    /// receipt). `.verifiedOnDevice` when the backend could not be reached and
+    /// the answer was made on the device (see `OfflineEntitlements`).
     public var verification: VerificationResult
 
     public init(

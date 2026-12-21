@@ -315,7 +315,7 @@ public extension Appsolo {
             if let cached = EntitlementsService.shared.current() {
                 return LogInResult(customerInfo: cached, created: created, superseded: true)
             }
-            let info = try await EntitlementsService.shared.refreshOrCachedWithinGrace()
+            let info = try await EntitlementsService.shared.refreshOrOffline()
             return LogInResult(customerInfo: info, created: created, superseded: true)
         }
 

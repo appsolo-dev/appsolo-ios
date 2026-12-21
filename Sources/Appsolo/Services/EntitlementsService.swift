@@ -1,19 +1,20 @@
 // packages/swiss-knife-ios/Sources/Appsolo/Services/EntitlementsService.swift
 //
 // Phase 5 step 2 — own entitlements service: disk-backed `CustomerInfo`
-// cache with a 24-hour offline grace window plus a backend refresh path that
-// fetches the user's full entitlement set from
-// `GET /api/sdk/entitlements/list`. Replaces the RevenueCat caching layer
+// cache plus a backend refresh path that fetches the user's full entitlement
+// set from `GET /api/sdk/entitlements/list`. Replaces the RevenueCat caching layer
 // that the rest of the SDK currently depends on.
 //
 // Why we own this (vs. delegating to RC)
 // --------------------------------------
-//   - Offline policy is OURS to set (locked decision: 24h grace from the last
-//     successful online refresh, with a silent-push invalidate hook). RC's
-//     cache policy is process-internal and not under our control.
+//   - Offline policy is OURS to set (owner decision 2026-12-21: paying users
+//     keep access when the backend is unreachable or gone). When a read
+//     fails, the last cached answer is served with each entitlement cut at
+//     its own expiration date, plus StoreKit's verified current entitlements
+//     (`OfflineEntitlements.swift`). There is no age limit on the cache.
 //   - Backend is the source of truth for entitlements; the SDK's job is to
-//     surface what the backend says, fall back to the most recent cache when
-//     offline, and reconcile on the next online opportunity.
+//     surface what the backend says, fall back to the offline answer when it
+//     cannot be read, and reconcile on the next online opportunity.
 //
 // Disk layout
 // -----------
@@ -59,9 +60,11 @@ public final class EntitlementsService {
 
     // MARK: Tunables
 
-    /// Locked decision: 24-hour offline grace from the last successful
-    /// online refresh. Older caches are treated as expired and force a
-    /// network call on the next `current()` request.
+    /// How long `current()` answers the cache without reading the backend.
+    /// Past it the next `getCustomerInfo()` reads the backend; when that read
+    /// fails the cache is still served, with each entitlement cut at its own
+    /// expiration date (`OfflineEntitlements`). It is a freshness window, not
+    /// a limit on how long a paying user keeps access offline.
     public static let cacheTTL: TimeInterval = 24 * 60 * 60
 
     /// When the app returns to the foreground, a cached `CustomerInfo` older
@@ -110,7 +113,7 @@ public final class EntitlementsService {
 
     /// Set by `markStale()`, cleared by the next successful refresh. While
     /// set, `current()` answers nil (so the caller refreshes) but the
-    /// snapshot is kept for `cachedWithinGrace()`. In memory only.
+    /// snapshot is kept for `offlineCustomerInfo()`. In memory only.
     private var staleMarked = false
 
     // MARK: Network seam
@@ -125,6 +128,17 @@ public final class EntitlementsService {
 
     /// `foregroundRefreshAge`; tests shorten it.
     internal var foregroundRefreshAge: TimeInterval = EntitlementsService.foregroundRefreshAge
+
+    /// Product → entitlement identifiers from the last successful reads,
+    /// what maps a StoreKit transaction to entitlements offline.
+    internal var productEntitlementMap = ProductEntitlementMap()
+
+    /// StoreKit 2's verified `Transaction.currentEntitlements`, read only
+    /// when the backend cannot be. The same source restore and sync post
+    /// (`PurchaseService.currentEntitlementsSource`, which tests replace).
+    internal var storeEntitlementsSource: () async -> [TransactionFacts] = {
+        await PurchaseService.shared.currentEntitlementsSource().map(\.facts)
+    }
 
     /// `observeForeground()` ran; its `AppLifecycle` subscription.
     private var observingForeground = false
@@ -226,39 +240,56 @@ public final class EntitlementsService {
 
     // MARK: Public read API
 
-    /// Return the cached `CustomerInfo` IFF it's still inside the 24h grace
-    /// window. Returns `nil` when the cache is missing or expired so the
-    /// caller knows to issue a refresh. Synchronous and cheap — used by
-    /// `Appsolo.getCustomerInfo()` as the fast path.
+    /// Return the cached `CustomerInfo` while it is fresh: younger than
+    /// `cacheTTL`, not marked stale, and with no active entitlement past its
+    /// expiration date (a renewal is then due, which only the backend knows
+    /// of). Returns `nil` otherwise so the caller reads the backend (and
+    /// answers `offlineCustomerInfo()` when that read fails). Synchronous and
+    /// cheap — used by `Appsolo.getCustomerInfo()` as the fast path.
     public func current() -> CustomerInfo? {
         queue.sync {
             if staleMarked { return nil }
-            return withinGraceLocked()
+            guard let snapshot = loadFromDiskIfNeededLocked() else { return nil }
+            let now = now()
+            if now.timeIntervalSince(snapshot.fetchedAt) > Self.cacheTTL { return nil }
+            let lapsed = snapshot.customerInfo.entitlements.active.values.contains {
+                $0.expirationDate.map { $0 <= now } ?? false
+            }
+            return lapsed ? nil : snapshot.customerInfo
         }
     }
 
-    /// The cached `CustomerInfo` while it is inside the 24h grace window,
-    /// even after `markStale()`: what a read answers when the refresh
-    /// `markStale()` asked for fails.
-    internal func cachedWithinGrace() -> CustomerInfo? {
-        queue.sync { withinGraceLocked() }
-    }
-
-    private func withinGraceLocked() -> CustomerInfo? {
-        let snapshot = loadFromDiskIfNeededLocked()
-        guard let snapshot else { return nil }
-        let age = now().timeIntervalSince(snapshot.fetchedAt)
-        if age > Self.cacheTTL {
-            return nil
+    /// What to answer when the backend cannot be read: the last cached
+    /// `CustomerInfo` (any age, even after `markStale()`) with each
+    /// entitlement cut at its own expiration date, plus what StoreKit's
+    /// verified current entitlements grant through `productEntitlementMap`.
+    /// Marked `.verifiedOnDevice`; never cached. Nil when there is no cache
+    /// and the store grants nothing. See `OfflineEntitlements`.
+    internal func offlineCustomerInfo() async -> CustomerInfo? {
+        let (cached, userId, source, map, now) = queue.sync {
+            (
+                loadFromDiskIfNeededLocked()?.customerInfo,
+                currentUserId,
+                storeEntitlementsSource,
+                productEntitlementMap,
+                now()
+            )
         }
-        return snapshot.customerInfo
+        let store = await source()
+        return OfflineEntitlements.customerInfo(
+            cached: cached,
+            store: store,
+            map: map.current(),
+            now: now,
+            userId: (userId?.isEmpty == false) ? userId! : Appsolo.backendSubjectId()
+        )
     }
 
     /// The cache is out of date (a grant made on the server, a promo code):
     /// `current()` answers nil until the next successful `refresh()`, so the
     /// next `Appsolo.getCustomerInfo()` reads the backend. Unlike
     /// `invalidate()` the snapshot is kept, so a read that fails can still
-    /// answer it inside the grace window.
+    /// answer it (`offlineCustomerInfo()`).
     public func markStale() {
         queue.sync {
             staleMarked = true
@@ -343,15 +374,24 @@ public final class EntitlementsService {
         return try await task.value
     }
 
-    /// `refresh()`, answering the cache inside the grace window when the
-    /// backend cannot be read: after `markStale()` (and `current()` answering
-    /// nil) a paying user keeps access through a network error. Throws only
-    /// when there is no usable cache either.
-    internal func refreshOrCachedWithinGrace(startedAfter mark: UInt64 = 0) async throws -> CustomerInfo {
+    /// `refresh()`, answering `offlineCustomerInfo()` when the backend
+    /// cannot be read, so a paying user keeps access through an outage of
+    /// any length. Throws only when there is no cache and the store grants
+    /// nothing either.
+    internal func refreshOrOffline(startedAfter mark: UInt64 = 0) async throws -> CustomerInfo {
         do {
             return try await refresh(startedAfter: mark)
         } catch {
-            if let cached = cachedWithinGrace() { return cached }
+            if case PurchasesError.notConfigured = error { throw error }
+            if let offline = await offlineCustomerInfo() {
+                os_log(
+                    "EntitlementsService: the backend could not be read (%{public}@); answering the entitlements known on the device",
+                    log: log,
+                    type: .info,
+                    String(describing: error)
+                )
+                return offline
+            }
             throw error
         }
     }
@@ -504,6 +544,9 @@ public final class EntitlementsService {
             transport = BackendHttpClientEntitlementsTransport()
             now = { Date() }
             foregroundRefreshAge = Self.foregroundRefreshAge
+            productEntitlementMap.reset()
+            productEntitlementMap = ProductEntitlementMap()
+            storeEntitlementsSource = { await PurchaseService.shared.currentEntitlementsSource().map(\.facts) }
             observingForeground = false
             if let token = foregroundObserverToken {
                 Task { @MainActor in AppLifecycle.unsubscribe(token) }
@@ -538,8 +581,8 @@ public final class EntitlementsService {
     // MARK: Internals — refresh implementation
 
     private func performRefresh(read: UInt64, resetsOnSubjectDeleted: Bool = true) async throws -> CustomerInfo {
-        let (urlOpt, apiKey, userId) = queue.sync {
-            (self.serverURL, self.apiKey, self.currentUserId)
+        let (urlOpt, apiKey, userId, productMap) = queue.sync {
+            (self.serverURL, self.apiKey, self.currentUserId, self.productEntitlementMap)
         }
         guard let apiKey, !apiKey.isEmpty else {
             throw PurchasesError.notConfigured
@@ -595,6 +638,9 @@ public final class EntitlementsService {
                 return try await refresh(startedAfter: readMark(), resetsOnSubjectDeleted: false)
             }
             return CustomerInfo.empty(originalAppUserId: effectiveUserId)
+        }
+        if let json = (try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any] {
+            productMap.record(fromEntitlementsList: json)
         }
         let info: CustomerInfo
         do {
@@ -658,8 +704,7 @@ public final class EntitlementsService {
         originalAppUserId: String
     ) throws -> CustomerInfo {
         // Empty body → empty CustomerInfo. Treat as "user has no
-        // entitlements" rather than throwing — keeps the offline grace path
-        // benign.
+        // entitlements" rather than throwing.
         guard !data.isEmpty,
               let json = try? JSONSerialization.jsonObject(with: data, options: []),
               let dict = json as? [String: Any] else {

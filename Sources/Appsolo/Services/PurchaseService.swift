@@ -545,8 +545,9 @@ public final class PurchaseService {
     /// Never calls `AppStore.sync()`, so it never shows the Apple ID sheet;
     /// keep `restorePurchases()` for a Restore button. With nothing new it
     /// sends no transaction and answers from the cache (refreshing only when
-    /// there is none or it is marked stale; a refresh that fails answers the
-    /// cache inside its grace window). A transaction the backend could not accept is
+    /// there is none, it is not fresh or it is marked stale; a refresh that
+    /// fails answers the entitlements known on the device, see
+    /// `OfflineEntitlements`). A transaction the backend could not accept is
     /// reported (`TransactionEvent.serverConfirmed == false`) and posted
     /// again by the next sync. A purchase the backend holds for another user
     /// stays with them (the sync never moves one) and is reported with
@@ -564,7 +565,7 @@ public final class PurchaseService {
         }
         // Answers the cache when the backend cannot be read (after
         // `invalidateCustomerInfoCache()`, say), as Android's sync does.
-        return try await EntitlementsService.shared.refreshOrCachedWithinGrace(startedAfter: outcome.readMark)
+        return try await EntitlementsService.shared.refreshOrOffline(startedAfter: outcome.readMark)
     }
 
     /// Schedule the automatic sync (configure, logIn). A newer trigger
@@ -784,7 +785,7 @@ public final class PurchaseService {
             // Recorded under the deleted subject, the device reset, and posted
             // once more under the new anonymous id with `restore: true` before
             // it was finished: the purchase is on the new identity.
-            let info = try await EntitlementsService.shared.refreshOrCachedWithinGrace(startedAfter: mark)
+            let info = try await EntitlementsService.shared.refreshOrOffline(startedAfter: mark)
             return Appsolo.PurchaseResult(transaction: storeTransaction, customerInfo: info)
         case .subjectDeletedRepostFailed(let error):
             // The post under the new identity failed: the purchase rejects
@@ -804,7 +805,7 @@ public final class PurchaseService {
                 EntitlementsService.shared.markStale()
                 return Appsolo.PurchaseResult(
                     transaction: storeTransaction,
-                    customerInfo: lastKnownCustomerInfo()
+                    customerInfo: await lastKnownCustomerInfo()
                 )
             }
         case .granted(let info):
@@ -813,7 +814,7 @@ public final class PurchaseService {
             if strict { throw error }
             return Appsolo.PurchaseResult(
                 transaction: storeTransaction,
-                customerInfo: lastKnownCustomerInfo(),
+                customerInfo: await lastKnownCustomerInfo(),
                 serverSyncPending: true,
                 serverSyncError: (error as? PurchasesError)
                     ?? .unknown(message: String(describing: error))
@@ -825,16 +826,19 @@ public final class PurchaseService {
             // so the purchase returns, pending.
             return Appsolo.PurchaseResult(
                 transaction: storeTransaction,
-                customerInfo: lastKnownCustomerInfo(),
+                customerInfo: await lastKnownCustomerInfo(),
                 serverSyncPending: true,
                 serverSyncError: nil
             )
         }
     }
 
-    /// The entitlements the SDK last read from the backend, or none.
-    private func lastKnownCustomerInfo() -> CustomerInfo {
-        EntitlementsService.shared.cachedWithinGrace()
+    /// What the device knows when the backend could not be read: the
+    /// offline answer (the last backend read cut at each entitlement's
+    /// expiration date, plus what StoreKit's verified current entitlements
+    /// grant, which includes the purchase just made), or none.
+    private func lastKnownCustomerInfo() async -> CustomerInfo {
+        await EntitlementsService.shared.offlineCustomerInfo()
             ?? .empty(originalAppUserId: Appsolo.backendSubjectId())
     }
 

@@ -30,7 +30,7 @@
 // We deliberately do NOT persist offerings to disk: they're cheap to refetch,
 // and a stale on-disk offerings list is more confusing than a one-shot
 // network call on cold start. Disk persistence stays the domain of
-// `EntitlementsService`, where offline-grace is the user-facing requirement.
+// `EntitlementsService`, where offline access is the user-facing requirement.
 
 import Foundation
 import StoreKit

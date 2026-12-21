@@ -29,7 +29,7 @@
 //                 install is not recorded as sent
 //   offerings,    DROPPED: the call throws           the caller asks again (reads
 //   entitlements  `PurchasesError.networkError`;     fall back to their caches:
-//                 nothing to queue for a read        entitlements within grace)
+//                 nothing to queue for a read        entitlements answer offline)
 //   identity      DROPPED: `Identity.logIn` throws   the caller calls it again
 //   attributes    DROPPED after the attributes       never (they were never
 //                 client's bounded in-memory retry   persisted)
