@@ -1,5 +1,5 @@
 // swift-tools-version:5.9
-// Appsolo 1.2.0. Generated from the Appsolo SDK sources: this
+// Appsolo 1.2.1. Generated from the Appsolo SDK sources: this
 // repository is a mirror, and every release replaces its contents.
 import PackageDescription
 

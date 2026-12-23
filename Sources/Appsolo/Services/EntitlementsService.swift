@@ -116,6 +116,14 @@ public final class EntitlementsService {
     /// snapshot is kept for `offlineCustomerInfo()`. In memory only.
     private var staleMarked = false
 
+    /// Whether this process read the cache from the backend (or a test
+    /// seeded it). A snapshot an earlier launch left on disk is never
+    /// answered by `current()` before a read: the backend may have withdrawn
+    /// an entitlement since (a refund, an expiry), and a relaunch must show
+    /// it. It still answers `offlineCustomerInfo()` when that read fails.
+    /// In memory only.
+    private var readThisProcess = false
+
     // MARK: Network seam
 
     /// Dependency seam — production wires `BackendHttpClientEntitlementsTransport`;
@@ -240,15 +248,16 @@ public final class EntitlementsService {
 
     // MARK: Public read API
 
-    /// Return the cached `CustomerInfo` while it is fresh: younger than
-    /// `cacheTTL`, not marked stale, and with no active entitlement past its
+    /// Return the cached `CustomerInfo` while it is fresh: read by this
+    /// process (a snapshot left by an earlier launch is read again first),
+    /// younger than `cacheTTL`, not marked stale, and with no active entitlement past its
     /// expiration date (a renewal is then due, which only the backend knows
     /// of). Returns `nil` otherwise so the caller reads the backend (and
     /// answers `offlineCustomerInfo()` when that read fails). Synchronous and
     /// cheap — used by `Appsolo.getCustomerInfo()` as the fast path.
     public func current() -> CustomerInfo? {
         queue.sync {
-            if staleMarked { return nil }
+            if staleMarked || !readThisProcess { return nil }
             guard let snapshot = loadFromDiskIfNeededLocked() else { return nil }
             let now = now()
             if now.timeIntervalSince(snapshot.fetchedAt) > Self.cacheTTL { return nil }
@@ -300,12 +309,12 @@ public final class EntitlementsService {
     }
 
     /// How old the cached `CustomerInfo` is (its last successful read), or
-    /// nil when there is none. Marked stale counts as no fresher than
-    /// `.infinity`, so a staleness check refreshes it.
+    /// nil when there is none. Marked stale, or left by an earlier launch,
+    /// counts as no fresher than `.infinity`, so a staleness check refreshes it.
     internal func cacheAge() -> TimeInterval? {
         queue.sync {
             guard let snapshot = loadFromDiskIfNeededLocked() else { return nil }
-            if staleMarked { return .infinity }
+            if staleMarked || !readThisProcess { return .infinity }
             return now().timeIntervalSince(snapshot.fetchedAt)
         }
     }
@@ -533,6 +542,7 @@ public final class EntitlementsService {
             cachedSnapshot = nil
             cacheLoaded = false
             staleMarked = false
+            readThisProcess = false
             inflightRefresh = nil
             readsStarted = 0
             readApplied = 0
@@ -574,7 +584,20 @@ public final class EntitlementsService {
             let cached = CachedCustomerInfo(customerInfo: info, fetchedAt: fetchedAt)
             cachedSnapshot = cached
             cacheLoaded = true
+            readThisProcess = true
             try? writeToDiskLocked(cached)
+        }
+    }
+
+    /// Test seam: what a relaunch sees, the snapshot on disk read again by
+    /// a process that has not read the backend yet.
+    internal func _simulateRelaunchForTesting() {
+        queue.sync {
+            cachedSnapshot = nil
+            cacheLoaded = false
+            staleMarked = false
+            readThisProcess = false
+            inflightRefresh = nil
         }
     }
 
@@ -668,6 +691,7 @@ public final class EntitlementsService {
             cachedSnapshot = cached
             cacheLoaded = true
             staleMarked = false
+            readThisProcess = true
             do { try writeToDiskLocked(cached) }
             catch {
                 os_log(

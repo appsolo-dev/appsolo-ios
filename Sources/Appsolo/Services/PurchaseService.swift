@@ -1637,6 +1637,8 @@ public final class PurchaseService {
             productId: facts.productId,
             jws: jws,
             userId: subject,
+            price: facts.price,
+            currency: facts.currencyCode,
             silentSync: silentSync,
             restore: restore
         )
@@ -1687,6 +1689,8 @@ public final class PurchaseService {
         productId: String,
         jws: String,
         userId: String,
+        price: Decimal? = nil,
+        currency: String? = nil,
         silentSync: Bool,
         restore: Bool
     ) async throws -> PostOutcome {
@@ -1708,6 +1712,14 @@ public final class PurchaseService {
         // A Restore (or a post under a new identity after a reset): the
         // backend may then claim a deleted user's purchase for this subject.
         if restore { body["restore"] = true }
+        // What the transaction cost (StoreKit's `price`, in the currency's
+        // major units, and its ISO 4217 code), when StoreKit says. The
+        // backend prefers the price Apple signed in the JWS; this is the
+        // fallback for a one-time purchase. Never sent when unknown.
+        if let price, let currency, !currency.isEmpty {
+            body["price"] = NSDecimalNumber(decimal: price).doubleValue
+            body["currency"] = currency
+        }
         let data = try JSONSerialization.data(withJSONObject: body, options: [])
         // The long write budget: one attempt may wait up to 60 s for the
         // backend to read the store and record the purchase, instead of 20 s
