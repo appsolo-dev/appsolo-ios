@@ -6,7 +6,7 @@
 # SDK's version sync, never by hand. The same sources are the Swift package's.
 Pod::Spec.new do |s|
   s.name         = "Appsolo"
-  s.version      = "1.2.2"
+  s.version      = "1.2.3"
   s.summary      = "Appsolo — clean Swift subscriptions SDK for native iOS, direct over StoreKit 2."
   s.homepage     = "https://github.com/appsolo-dev/appsolo-ios"
   s.license      = { :type => "MIT", :file => "LICENSE" }
