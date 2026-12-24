@@ -7,7 +7,7 @@
 # Appsolo.podspec, under the same tag and version.
 Pod::Spec.new do |s|
   s.name         = "AppsoloNotificationService"
-  s.version      = "1.2.1"
+  s.version      = "1.2.2"
   s.summary      = "Appsolo push — UNNotificationServiceExtension base class (image attachments, received tracking)."
   s.homepage     = "https://github.com/appsolo-dev/appsolo-ios"
   s.license      = { :type => "MIT", :file => "LICENSE" }

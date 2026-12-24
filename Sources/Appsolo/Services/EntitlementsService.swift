@@ -259,10 +259,10 @@ public final class EntitlementsService {
         queue.sync {
             if staleMarked || !readThisProcess { return nil }
             guard let snapshot = loadFromDiskIfNeededLocked() else { return nil }
-            let now = now()
-            if now.timeIntervalSince(snapshot.fetchedAt) > Self.cacheTTL { return nil }
+            let at = self.now()
+            if at.timeIntervalSince(snapshot.fetchedAt) > Self.cacheTTL { return nil }
             let lapsed = snapshot.customerInfo.entitlements.active.values.contains {
-                $0.expirationDate.map { $0 <= now } ?? false
+                $0.expirationDate.map { $0 <= at } ?? false
             }
             return lapsed ? nil : snapshot.customerInfo
         }
@@ -275,13 +275,16 @@ public final class EntitlementsService {
     /// Marked `.verifiedOnDevice`; never cached. Nil when there is no cache
     /// and the store grants nothing. See `OfflineEntitlements`.
     internal func offlineCustomerInfo() async -> CustomerInfo? {
-        let (cached, userId, source, map, now) = queue.sync {
+        // Read the clock before the tuple: a tuple binding named like the
+        // `now` property makes some Xcode versions fail to type-check the
+        // closure ("failed to produce diagnostic for expression").
+        let at = self.now()
+        let (cached, userId, source, map) = queue.sync {
             (
                 loadFromDiskIfNeededLocked()?.customerInfo,
                 currentUserId,
                 storeEntitlementsSource,
-                productEntitlementMap,
-                now()
+                productEntitlementMap
             )
         }
         let store = await source()
@@ -289,7 +292,7 @@ public final class EntitlementsService {
             cached: cached,
             store: store,
             map: map.current(),
-            now: now,
+            now: at,
             userId: (userId?.isEmpty == false) ? userId! : Appsolo.backendSubjectId()
         )
     }
